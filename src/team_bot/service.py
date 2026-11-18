@@ -429,7 +429,16 @@ class Service:
             await reply('\n'.join(f"M{r.message_id}: {r.attachment.get('name', 'файл')} "
                                   f"({'в памяти' if r.attachment.get('indexed') else 'ожидает обработки'})"
                                   for r in rows) or 'Сохранённых файлов нет.')
-        elif cmd in ("ask", "summarize", "analyze", "lesson_plan", "manage_reminders"):
+        elif cmd in ("ask", "summarize", "analyze", "lesson_plan", "manage_reminders", "create_reminders"):
+            if cmd == 'create_reminders':
+                from .text_reminders import simple_relative
+                simple = simple_relative(args)
+                if simple:
+                    await self.reminder_command(session, message, group, scope, uid, admin, 'remind', simple, reply)
+                    return
+                if not group.timezone:
+                    await reply('Задайте зону группы: /config set timezone Europe/Moscow.')
+                    return
             if cmd == "lesson_plan" and not admin:
                 await reply("Общие напоминания по расписанию создаёт только администратор.")
                 return
@@ -467,6 +476,8 @@ class Service:
             payload = {"question": args, "message_id": message.message_id,
                        "reply_id": source.message_id if source else None,
                        "epoch": group.epoch, "config_version": group.version}
+            if cmd == 'create_reminders':
+                payload['timezone'] = group.timezone
             if cmd == 'analyze':
                 import re
                 ids = list(dict.fromkeys(int(x) for x in re.findall(r'\bM(\d+)\b', args, re.I)))
@@ -623,6 +634,23 @@ class Service:
                 await reply("Источник и зависимая память удалены.")
         elif not admin:
             await reply("Это действие доступно администратору.")
+        elif action == 'remember':
+            source = message.reply_to_message
+            if not group.capture:
+                await reply('Сначала включите сохранение: /context enable.')
+                return
+            if not source or source.chat.id != message.chat.id or source.external_reply or (
+                (source.message_thread_id or 0) != scope.thread):
+                await reply('Ответьте /context remember на сообщение в этой же теме. '
+                            'Бот не может запросить старую историю Telegram; нужный текст можно '
+                            'явно переслать или скопировать в эту тему и сохранить ответом.')
+                return
+            existing = await session.scalar(select(Message.id).where(Message.scope_id == scope.id,
+                Message.message_id == source.message_id))
+            if not existing:
+                await self.save_message(session, source, group, scope, False)
+            await reply('Источник уже сохранён или принят для памяти текущей темы. '
+                        'Файлы требуют успешного извлечения. /context status')
         elif action == "enable":
             await self.pending(session, message, group, scope, uid, "capture", {},
                                PRIVACY + "\nПодтвердите, что участники уведомлены и сохранение разрешено.")
@@ -802,6 +830,18 @@ class Service:
                         if payload.get('text') is not None:
                             row.text = payload['text']
             await reply(f"Готово. Обновлено напоминаний: {len(rows)}.")
+        elif pending.kind == 'create_reminders':
+            if payload['epoch'] != group.epoch:
+                await reply('Контекст изменился. Повторите просьбу.')
+                return
+            upcoming = [next_run(item['spec'], utcnow()) for item in payload['items']]
+            if not all(upcoming):
+                await reply('Некоторые даты уже прошли. Повторите просьбу.')
+                return
+            for item, at in zip(payload['items'], upcoming):
+                session.add(Reminder(group_id=group.id, scope_id=scope.id, owner=uid, shared=False,
+                                     text=item['text'], spec=item['spec'], next_at=at))
+            await reply(f"Напоминания сохранены: {len(upcoming)}. /reminders")
         elif pending.kind == "capture":
             group.capture = True
             await reply("Сохранение разрешённого контекста включено. /privacy — правила для участников.")

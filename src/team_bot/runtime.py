@@ -254,6 +254,7 @@ async def run_job(db, bot, router, vault, settings):
             Message.scope_id == scope.id, Message.expires_at > now))).all())
     plan_items = None
     management = None
+    creation = None
     if job_kind in ("analyze", "lesson_plan", "index_file") and "extracted" not in payload:
         path = Path("/media") / identifier
         try:
@@ -287,7 +288,16 @@ async def run_job(db, bot, router, vault, settings):
         images = None
         question = payload.get("question") or (
             "Составь краткий итог: решения, авторы позиций, открытые вопросы. Не добавляй новых фактов.")
-        if job_kind == "manage_reminders":
+        if job_kind == 'create_reminders':
+            from .text_reminders import propose
+            try:
+                creation = await propose(router, key_text, records, question, payload['timezone'],
+                                         utcnow())
+                answer = ''
+            except (ValueError, Unavailable) as exc:
+                answer = str(exc) if type(exc) is ValueError or isinstance(exc, Unavailable) else (
+                    'Не удалось разобрать напоминания. Уточните даты, время и текст.')
+        elif job_kind == "manage_reminders":
             from .reminder_management import propose
             try:
                 async with db.transaction() as session:
@@ -399,6 +409,21 @@ async def run_job(db, bot, router, vault, settings):
                 return
         if not await is_member(bot, group.chat_id, current.owner):
             current.state, current.payload = "access_denied", {}
+            return
+        if job_kind == 'create_reminders' and creation is not None:
+            from .models import Pending
+            action = secrets.token_hex(12)
+            session.add(Pending(id=action, group_id=group.id, scope_id=scope.id, user_id=current.owner,
+                kind='create_reminders', payload={'items': creation, 'epoch': group.epoch},
+                expires_at=utcnow() + timedelta(minutes=10)))
+            preview = '\n'.join(f"{item['spec']['at']} — {item['text']}" for item in creation)
+            await add_job_output(session, current, group, scope,
+                f"Создать ваших напоминаний в этой теме: {len(creation)}. Зона: {payload['timezone']}.\n"
+                + preview + '\nПодтвердите кнопкой (10 минут).', settings.retention_days)
+            await session.execute(update(Outbox).where(Outbox.dedup.like(f'job:{current.id}:%')).values(
+                buttons={'action': action, 'epoch': group.epoch, 'config_version': group.version,
+                         'owner': current.owner, 'retention_days': settings.retention_days}))
+            current.state, current.payload, current.lease_until = 'done', {}, None
             return
         if job_kind == "manage_reminders" and management is not None:
             from .models import Pending

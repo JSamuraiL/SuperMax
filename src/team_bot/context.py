@@ -38,8 +38,8 @@ async def build_context(session, scope_id, question, budget=7000, reply_id=None,
     # Full text query remains scoped in SQL; no global retrieval followed by filtering.
     if question.strip():
         relevant = list((await session.scalars(select(Message).where(
-            *base, func.to_tsvector("simple", Message.text).op("@@")(
-                func.plainto_tsquery("simple", question[:500])))
+            *base, func.to_tsvector("russian", Message.text).op("@@")(
+                func.websearch_to_tsquery("russian", ' OR '.join(question[:500].split()))))
             .order_by(Message.sent_at.desc()).limit(8))).all())
     else:
         relevant = []
