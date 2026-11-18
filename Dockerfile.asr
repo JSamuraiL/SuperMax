@@ -1,0 +1,10 @@
+# Optional local speech recognition; no downloading models inside the worker.
+FROM debian:bookworm-slim AS whisper
+RUN apt-get update && apt-get install -y --no-install-recommends git cmake g++ ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN git clone --branch v1.8.2 --depth 1 https://github.com/ggml-org/whisper.cpp.git /whisper
+RUN cmake -S /whisper -B /whisper/build -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DWHISPER_BUILD_TESTS=OFF && cmake --build /whisper/build --config Release -j2
+FROM supermax-bot:1.0.0
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY --from=whisper /whisper/build/bin/whisper-cli /opt/whisper/whisper-cli
+USER 10001:10001

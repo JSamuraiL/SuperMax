@@ -1,0 +1,117 @@
+name: ${COMPOSE_PROJECT_NAME:-supermax}
+x-app: &app
+  build:
+    context: .
+    target: base
+  image: supermax-bot:1.0.0
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  tmpfs: ["/tmp:size=128m,mode=1777"]
+  logging:
+    driver: json-file
+    options: {max-size: "5m", max-file: "3"}
+  environment: &env
+    LLM_PROVIDER: ${LLM_PROVIDER:-openrouter}
+    OHMYLAMA_MODEL: ${OHMYLAMA_MODEL:-glm-5.2}
+    POSTGRES_DB: ${POSTGRES_DB:-supermax}
+    OPENROUTER_MODELS: ${OPENROUTER_MODELS:-nvidia/nemotron-3.5-lightning:free}
+    MEDIA_ENABLED: ${MEDIA_ENABLED:-false}
+    ASR_ENABLED: ${ASR_ENABLED:-false}
+    RETENTION_DAYS: ${RETENTION_DAYS:-30}
+    GROUP_DAILY_REQUESTS: ${GROUP_DAILY_REQUESTS:-40}
+    USER_DAILY_REQUESTS: ${USER_DAILY_REQUESTS:-10}
+    LLM_INPUT_CHARS: ${LLM_INPUT_CHARS:-12000}
+    LLM_OUTPUT_TOKENS: ${LLM_OUTPUT_TOKENS:-8192}
+services:
+  db:
+    image: postgres:16.11-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-supermax}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin_password
+    secrets: [db_admin_password]
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    networks: [private]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U postgres -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "3"}
+  migrate:
+    <<: *app
+    restart: "no"
+    command: [python, -m, team_bot.manage, migrate]
+    environment:
+      <<: *env
+      DB_ROLE: postgres
+    secrets: [db_admin_password, db_bot_password, db_worker_password]
+    networks: [private]
+    depends_on:
+      db: {condition: service_healthy}
+  bot:
+    <<: *app
+    secrets: [bot_token, master_key, db_bot_password]
+    networks: [private, outgoing]
+    volumes: ["media_temp:/media"]
+    mem_limit: 768m
+    pids_limit: 100
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+  media-worker:
+    <<: *app
+    profiles: [media]
+    command: [python, -m, team_bot.worker]
+    environment:
+      <<: *env
+      DB_ROLE: media_worker
+    secrets: [db_worker_password]
+    networks: [private]
+    volumes: ["media_temp:/media"]
+    tmpfs: ["/tmp:size=512m,mode=1777"]
+    mem_limit: 3g
+    cpus: 2
+    pids_limit: 64
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+  backup:
+    <<: *app
+    profiles: [tools]
+    command: [python, -m, team_bot.manage, backup]
+    environment:
+      <<: *env
+      DB_ROLE: postgres
+    secrets: [db_admin_password, backup_key]
+    networks: [private]
+    volumes: ["./backups:/backups"]
+    restart: "no"
+  backup-scheduler:
+    <<: *app
+    command: [python, -m, team_bot.manage, backup-daemon]
+    environment:
+      <<: *env
+      DB_ROLE: postgres
+    secrets: [db_admin_password, backup_key]
+    networks: [private]
+    volumes: ["./backups:/backups"]
+    mem_limit: 512m
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+volumes:
+  postgres_data:
+  media_temp:
+networks:
+  private: {internal: true}
+  outgoing: {}
+secrets:
+  bot_token: {file: ./secrets/bot_token.txt}
+  master_key: {file: ./secrets/master_key.txt}
+  db_admin_password: {file: ./secrets/db_admin_password.txt}
+  db_bot_password: {file: ./secrets/db_bot_password.txt}
+  db_worker_password: {file: ./secrets/db_worker_password.txt}
+  backup_key: {file: ./secrets/backup_key.txt}

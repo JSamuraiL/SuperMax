@@ -1,0 +1,10 @@
+services:
+  media-worker:
+    image: supermax-bot-asr:1.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile.asr
+    environment:
+      ASR_ENABLED: 'true'
+    volumes:
+      - ./model_cache:/models:ro

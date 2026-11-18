@@ -1,0 +1,38 @@
+name: supermax-test
+services:
+  db:
+    image: postgres:16.11-bookworm
+    environment:
+      POSTGRES_DB: supermax
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_admin_password
+    secrets: [db_admin_password]
+    networks: [test]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U postgres -d supermax"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  migrate:
+    image: supermax-test:local
+    command: [python, -m, team_bot.manage, migrate]
+    secrets: [db_admin_password, db_bot_password, db_worker_password]
+    networks: [test]
+    depends_on:
+      db: {condition: service_healthy}
+  tests:
+    image: supermax-test:local
+    environment:
+      TEST_DATABASE: '1'
+    secrets: [db_admin_password, db_bot_password, db_worker_password, backup_key]
+    tmpfs: ["/backups:mode=1777"]
+    networks: [test]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+secrets:
+  db_admin_password: {file: ./.test-secrets/db_admin_password.txt}
+  db_bot_password: {file: ./.test-secrets/db_bot_password.txt}
+  db_worker_password: {file: ./.test-secrets/db_worker_password.txt}
+  backup_key: {file: ./.test-secrets/backup_key.txt}
+networks:
+  test: {internal: true}
