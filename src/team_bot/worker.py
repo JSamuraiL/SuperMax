@@ -25,21 +25,24 @@ async def tick(db, settings):
             return
         row.state, row.lease_until = "running", utcnow() + timedelta(minutes=10)
         identifier, kind = row.id, row.kind
-    path = Path("/media") / identifier
+    path = settings.media_dir / identifier
     result, success = {}, False
     try:
         if not path.is_file() or path.is_symlink():
             raise ValueError("invalid_path")
         with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as error:
             args = [sys.executable, "-m", "team_bot.media_parser", str(path), kind]
+            if settings.media_lite:
+                args.append('--lite')
             if settings.asr:
                 args.append("--asr")
             # No environment DB credentials; no secret files are mounted in this container.
             process = await asyncio.create_subprocess_exec(*args, stdout=output, stderr=error,
-                start_new_session=True, env={"PATH": os.environ["PATH"], "HOME": "/tmp",
+                start_new_session=True, cwd=str(Path(__file__).resolve().parent.parent),
+                env={"PATH": os.environ["PATH"], "HOME": "/tmp",
                                              "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
             try:
-                await asyncio.wait_for(process.wait(), timeout=480)
+                await asyncio.wait_for(process.wait(), timeout=90 if settings.media_lite else 480)
             finally:
                 # Kill the process group, including lingering FFmpeg/Tesseract children.
                 try:
@@ -51,10 +54,14 @@ async def tick(db, settings):
             output.seek(0)
             result = json.loads(output.read())
             success = not result.get("error")
-    except Exception:
+    except Exception as exc:
+        logging.warning('media_parse_failed job=%s type=%s', identifier, type(exc).__name__)
         result = {"error": "unsafe_or_unsupported_file"}
     finally:
-        path.unlink(missing_ok=True)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logging.warning('media_cleanup_failed job=%s', identifier)
     async with db.transaction() as session:
         row = await session.get(MediaTask, identifier, with_for_update=True)
         if row:

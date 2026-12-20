@@ -24,6 +24,7 @@ x-app: &app
     USER_DAILY_REQUESTS: ${USER_DAILY_REQUESTS:-10}
     LLM_INPUT_CHARS: ${LLM_INPUT_CHARS:-12000}
     LLM_OUTPUT_TOKENS: ${LLM_OUTPUT_TOKENS:-8192}
+    OHMYLAMA_VISION: ${OHMYLAMA_VISION:-false}
 services:
   db:
     image: postgres:16.11-bookworm

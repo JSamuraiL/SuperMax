@@ -32,7 +32,7 @@ def deny_network():
     if not context:
         raise RuntimeError("sandbox_init_failed")
     try:
-        for name in (b"socket", b"socketpair", b"connect", b"bind", b"listen", b"accept", b"accept4"):
+        for name in (b"socket", b"socketpair", b"connect", b"bind", b"listen", b"accept", b"accept4", b'socketcall'):
             number = lib.seccomp_syscall_resolve_name(name)
             if number >= 0 and lib.seccomp_rule_add(context, 0x00050000 | errno.EPERM, number, 0) != 0:
                 raise RuntimeError("sandbox_rule_failed")
@@ -42,9 +42,11 @@ def deny_network():
         lib.seccomp_release(context)
 
 
-def check_zip(path):
+def check_zip(path, lite=False):
     with zipfile.ZipFile(path) as archive:
         infos = archive.infolist()
+        if lite and (len(infos) > 400 or sum(i.file_size for i in infos) > 12_000_000):
+            raise ValueError('lite_archive_limit')
         if len(infos) > 1000 or sum(i.file_size for i in infos) > 100_000_000:
             raise ValueError("archive_limit")
         names = set()
@@ -91,7 +93,7 @@ def normalized_image(image):
     return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode()
 
 
-def extract(path: Path, kind: str, asr=False):
+def extract(path: Path, kind: str, asr=False, lite=False):
     import magic
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = 20_000_000
@@ -99,27 +101,46 @@ def extract(path: Path, kind: str, asr=False):
     text = ""
     images = []
     notice = ""
+    if lite and (path.stat().st_size > 3_000_000 or kind == 'video'):
+        raise ValueError('lite_limit')
     if path.stat().st_size > (15_000_000 if kind == "video" else 10_000_000):
         raise ValueError("byte_limit")
     if mime in ("image/jpeg", "image/png", "image/webp"):
         with Image.open(path) as image:
             if image.width * image.height > 20_000_000 or getattr(image, "n_frames", 1) > 1:
                 raise ValueError("image_limit")
+            if lite and image.width * image.height > 4_000_000:
+                raise ValueError('lite_pixels')
             image.load()
-            images = [normalized_image(image)]
-            text = "Фото, OCR (возможны ошибки):\n" + ocr(image)
+            if lite:
+                image.thumbnail((1600, 1600))
+            else:
+                images = [normalized_image(image)]
+            if lite:
+                images = [normalized_image(image)]
+            try:
+                recognized = ocr(image)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                recognized = ''
+            if recognized.strip():
+                text = "Фото, OCR (возможны ошибки):\n" + recognized
     elif mime == "application/pdf":
         from pypdf import PdfReader
         reader = PdfReader(path)
         if reader.is_encrypted or len(reader.pages) > 100:
             raise ValueError("pdf_limit")
-        import pypdfium2 as pdfium
+        if lite and len(reader.pages) > 12:
+            raise ValueError('lite_pages')
         pdf = None
         ocr_count = 0
         fragments = []
         for number, page in enumerate(reader.pages):
             piece = (page.extract_text() or "")[:MAX_TEXT]
-            if len(piece.strip()) < 30:
+            if lite and not piece.strip():
+                notice = 'Обнаружена страница без текста. В лёгком режиме сканы PDF не распознаются.'
+                continue
+            if not lite and len(piece.strip()) < 30:
+                import pypdfium2 as pdfium
                 if ocr_count >= 20:
                     notice = "Пропущены сканы сверх лимита 20 OCR-страниц."
                     continue
@@ -144,30 +165,70 @@ def extract(path: Path, kind: str, asr=False):
             pdf.close()
     elif mime in ("application/zip", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
-        names = check_zip(path)
+        names = check_zip(path, lite=lite)
         if "word/document.xml" in names:
             from docx import Document
-            doc = Document(path)
-            parts = [p.text for p in doc.paragraphs]
-            for table in doc.tables:
-                for row in table.rows[:1000]:
-                    parts.append(" | ".join(cell.text for cell in row.cells))
-            text = "\n".join(parts)[:MAX_TEXT]
+            from docx.text.paragraph import Paragraph
+            from docx.table import Table
+            doc = Document(str(path))
+            parts, size = [], 0
+            for block in doc.element.body.iterchildren():
+                if block.tag.endswith('}p'):
+                    lines = [Paragraph(block, doc).text]
+                elif block.tag.endswith('}tbl'):
+                    lines = (' | '.join(cell.text for cell in row.cells) for row in Table(block, doc).rows)
+                else:
+                    continue
+                for line in lines:
+                    size += len(line) + 1
+                    if size > MAX_TEXT:
+                        notice = 'Документ обработан частично: лимит текста.'
+                        break
+                    parts.append(line)
+                if notice:
+                    break
+            text = '\n'.join(parts)
         elif "xl/workbook.xml" in names:
             from openpyxl import load_workbook
-            book = load_workbook(path, read_only=True, data_only=True, keep_links=False)
-            parts, cells = [], 0
-            for sheet in book.worksheets[:20]:
-                parts.append("Лист: " + sheet.title)
-                for number, row in enumerate(sheet.iter_rows(max_row=2000, max_col=40, values_only=True), 1):
-                    parts.append(f"{number}: " + " | ".join(str(v)[:1000] if v is not None else "" for v in row))
-                    cells += len(row)
-                    if cells >= 20000 or sum(map(len, parts)) >= MAX_TEXT:
-                        notice = "Таблица обработана частично; формулы не вычислялись."
-                        break
-            book.close()
-            text = "\n".join(parts)[:MAX_TEXT]
-            notice += " Cached-значения формул могут отсутствовать или устареть."
+            # Worker paths are opaque IDs without .xlsx; pass a stream, not a filename.
+            with path.open('rb') as stream:
+                book = load_workbook(stream, read_only=True, data_only=False, keep_links=False)
+                try:
+                    parts, cells, size = [], 0, 0
+                    warning = 'Таблица обработана частично: лимит строк, ячеек или текста.'
+                    for sheet in book.worksheets[:20]:
+                        parts.append('Лист: ' + sheet.title)
+                        size += len(parts[-1]) + 1
+                        if (sheet.max_column or 0) > 40 or (sheet.max_row or 0) > 2000:
+                            notice = warning
+                        width = min(sheet.max_column or 40, 40)
+                        for number, row in enumerate(sheet.iter_rows(max_row=2001, max_col=width), 1):
+                            cells += len(row)
+                            if number > 2000 or cells > (10000 if lite else 20000):
+                                notice = warning
+                                break
+                            values = []
+                            for cell in row:
+                                if cell.data_type == 'f':
+                                    notice = 'В таблице есть формулы. Значения не вычислялись.'
+                                    values.append('[формула]')
+                                else:
+                                    values.append('' if cell.value is None else str(cell.value))
+                            if not any(values):
+                                continue
+                            line = f'{number}: ' + ' | '.join(values).rstrip(' |')
+                            size += len(line) + 1
+                            if size > MAX_TEXT:
+                                notice = warning
+                                break
+                            parts.append(line)
+                        if size > MAX_TEXT or cells > (10000 if lite else 20000):
+                            break
+                    if len(book.worksheets) > 20:
+                        notice = warning
+                    text = '\n'.join(parts)[:MAX_TEXT]
+                finally:
+                    book.close()
         else:
             raise ValueError("unsupported_archive")
     elif mime.startswith("text/") or mime in ("application/csv",):
@@ -216,19 +277,21 @@ def extract(path: Path, kind: str, asr=False):
         notice += " Выборка до 12 кадров; промежуточные события могут быть пропущены. Vision — до 4 кадров."
     else:
         raise ValueError("unsupported_type")
-    pieces = [text[i:i + 6000] for i in range(0, len(text), 5800)][:8]
+    pieces = [text[i:i + 6000] for i in range(0, len(text), 6000)][:8]
     return {"chunks": pieces, "images": images, "notice": notice}
 
 
 def main():
     deny_network()
-    resource.setrlimit(resource.RLIMIT_CPU, (300, 310))
-    resource.setrlimit(resource.RLIMIT_AS, (2_500_000_000, 2_500_000_000))
+    lite = '--lite' in sys.argv
+    resource.setrlimit(resource.RLIMIT_CPU, (60, 65) if lite else (300, 310))
+    memory = 256 * 1024 * 1024 if lite else 2_500_000_000
+    resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     resource.setrlimit(resource.RLIMIT_FSIZE, (100_000_000, 100_000_000))
     resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
     os.umask(0o077)
     try:
-        result = extract(Path(sys.argv[1]), sys.argv[2], "--asr" in sys.argv)
+        result = extract(Path(sys.argv[1]), sys.argv[2], "--asr" in sys.argv, lite=lite)
         sys.stdout.write(json.dumps(result, ensure_ascii=False))
     except Exception:
         sys.stdout.write('{"error":"unsafe_or_unsupported_file"}')

@@ -54,3 +54,13 @@ def test_parser_network_denied():
     process = subprocess.run([sys.executable, '-c', code], capture_output=True, timeout=10)
     assert process.returncode != 0
     assert b'Operation not permitted' in process.stderr
+
+
+def test_lite_subprocess(tmp_path):
+    import json
+    import subprocess
+    path = tmp_path / 'data'
+    path.write_bytes('Тест'.encode('cp1251'))
+    result = subprocess.run([sys.executable, '-m', 'team_bot.media_parser', str(path), 'document', '--lite'],
+                            capture_output=True, timeout=20, check=True)
+    assert json.loads(result.stdout)['chunks'] == ['Тест']

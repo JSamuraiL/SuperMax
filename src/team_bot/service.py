@@ -141,7 +141,8 @@ class Service:
             row = Message(**values)
             session.add(row)
         await session.flush()
-        if meta and self.settings.media and not edited and meta.get('size') and meta['size'] <= 10_000_000:
+        if (meta and self.settings.media and not self.settings.media_lite and not edited
+                and meta.get('size') and meta['size'] <= 10_000_000):
             queued = await session.scalar(select(Job.id).where(Job.group_id == group.id,
                 Job.kind == 'index_file', Job.state.in_(['pending', 'running', 'waiting_media']))
                 .offset(19).limit(1))
@@ -430,6 +431,13 @@ class Service:
                                   f"({'в памяти' if r.attachment.get('indexed') else 'ожидает обработки'})"
                                   for r in rows) or 'Сохранённых файлов нет.')
         elif cmd in ("ask", "summarize", "analyze", "lesson_plan", "manage_reminders", "create_reminders"):
+            import logging
+            log = logging.getLogger('supermax')
+            log.info('request update=%s kind=%s', self.update_id, cmd)
+            if cmd in ('analyze', 'lesson_plan') and not self.settings.media:
+                log.info('media_disabled update=%s', self.update_id)
+                await reply('Обработка вложений отключена на сервере. Пришлите текст сообщением.')
+                return
             if cmd == 'create_reminders':
                 from .text_reminders import simple_relative
                 simple = simple_relative(args)
@@ -447,6 +455,8 @@ class Service:
                 return
             # Scoped queue bound prevents flooding before rate limits/worker processing.
             outstanding = await session.scalar(select(Job.id).where(Job.group_id == group.id,
+                Job.kind.in_(('analyze', 'lesson_plan')) if cmd in ('analyze', 'lesson_plan')
+                else Job.kind.not_in(('index_file', 'analyze', 'lesson_plan')),
                 Job.state.in_(["pending", "running", "waiting_media"])).offset(9).limit(1))
             if outstanding:
                 await reply("Очередь группы заполнена (10 задач). Попробуйте позже.")
@@ -471,6 +481,7 @@ class Service:
                 await reply("Локальная квота исчерпана. Попробуйте позже.")
                 return
             identifier = secrets.token_hex(12)
+            log.info('request_job update=%s job=%s kind=%s', self.update_id, identifier, cmd)
             from .routing import attachment_source
             source = attachment_source(message)
             payload = {"question": args, "message_id": message.message_id,

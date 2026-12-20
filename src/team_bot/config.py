@@ -23,6 +23,9 @@ class Settings(BaseModel):
     input_chars: int = Field(default=12000, ge=1000, le=24000)
     output_tokens: int = Field(default=8192, ge=100)
     media: bool = False
+    media_lite: bool = False
+    lama_vision: bool = False
+    media_dir: Path = Path('/media')
     asr: bool = False
     models: list[str]
 
@@ -37,6 +40,9 @@ class Settings(BaseModel):
             input_chars=os.getenv("LLM_INPUT_CHARS", "12000"),
             output_tokens=os.getenv("LLM_OUTPUT_TOKENS", "8192"),
             media=os.getenv("MEDIA_ENABLED", "false"),
+            media_lite=os.getenv('MEDIA_LITE', 'false'),
+            lama_vision=os.getenv('OHMYLAMA_VISION', 'false'),
+            media_dir=os.getenv('MEDIA_DIR', '/media'),
             asr=os.getenv("ASR_ENABLED", "false"),
             models=[x.strip() for x in os.getenv(
                 "OPENROUTER_MODELS", "nvidia/nemotron-3.5-lightning:free"

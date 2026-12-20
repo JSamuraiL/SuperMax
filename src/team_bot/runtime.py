@@ -3,7 +3,6 @@ import io
 import logging
 import secrets
 from datetime import timedelta
-from pathlib import Path
 
 from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter,
                                 TelegramNetworkError, TelegramServerError)
@@ -18,6 +17,7 @@ from .models import (Group, Job, Key, MediaTask, Message, Occurrence, Outbox, Re
 from .openrouter import Unavailable
 from .schedules import next_run
 from .security import is_member, is_admin, redact
+from .diagnostics import failure
 
 
 logger = logging.getLogger("supermax")
@@ -66,6 +66,7 @@ async def send_tick(db, bot, last_sent):
         if not row:
             return
         if row.attempts >= 4:
+            logger.error('delivery_exhausted outbox=%s', row.id)
             row.state, row.text, row.buttons = "failed", "", {}
             return
         if row.reminder_id:
@@ -126,6 +127,7 @@ async def send_tick(db, bot, last_sent):
                 values.update(text=plain(values["text"]), parse_mode=None)
                 sent = await bot.send_message(**values)
             current.state, current.lease_until, current.sent_message_id = "sent", None, sent.message_id
+            logger.info('telegram_sent outbox=%s reminder=%s', identifier, bool(current.reminder_id))
             if current.buttons.get('action'):
                 from .message_cleanup import queue_delete
                 from .models import Pending
@@ -148,10 +150,12 @@ async def send_tick(db, bot, last_sent):
                     reminder.active, reminder.status = False, "completed"
             current.text, current.buttons = "", {}
     except TelegramRetryAfter as exc:
+        logger.warning('delivery_rate_limit outbox=%s seconds=%s', identifier, exc.retry_after)
         async with db.transaction() as session:
             await session.execute(update(Outbox).where(Outbox.id == identifier).values(
                 state="pending", lease_until=None, run_after=utcnow() + timedelta(seconds=exc.retry_after + 1)))
-    except (TelegramForbiddenError, TelegramBadRequest):
+    except (TelegramForbiddenError, TelegramBadRequest) as exc:
+        failure('delivery_rejected', exc, outbox=identifier)
         async with db.transaction() as session:
             current = await session.get(Outbox, identifier)
             if current:
@@ -178,14 +182,48 @@ async def add_job_output(session, job, group, scope, body, retention_days=30):
         ).on_conflict_do_nothing())
 
 
-async def run_job(db, bot, router, vault, settings):
+MEDIA_KINDS = ('index_file', 'analyze', 'lesson_plan')
+
+
+async def run_job(db, bot, router, vault, settings, *, media_lane=False):
+    trace = {}
+    start = asyncio.get_running_loop().time()
+    try:
+        await asyncio.wait_for(_run_job(db, bot, router, vault, settings, media_lane, trace),
+                               timeout=600 if media_lane else 150)
+    except Exception as exc:
+        failure('job_failed', exc, **trace)
+        if 'job' not in trace:
+            return
+        # An exception before the lease commit used to leave the oldest job
+        # permanently first. Do not repeat a possibly billed provider call.
+        async with db.transaction() as session:
+            job = await session.get(Job, trace['job'], with_for_update=True)
+            if job and job.state in ('pending', 'running', 'waiting_media'):
+                group = await session.get(Group, job.group_id)
+                scope = await session.get(Scope, job.scope_id)
+                if (job.kind != 'index_file' and group and scope and group.active
+                        and job.payload.get('epoch') == group.epoch
+                        and job.payload.get('config_version') == group.version):
+                    await add_job_output(session, job, group, scope,
+                        'Не удалось завершить запрос. Проверьте журнал бота. Автоповтора нет.')
+                job.state, job.payload, job.lease_until = 'failed', {}, None
+        return
+    if trace and trace.get('stage') != 'waiting':
+        logger.info('job_tick job=%s kind=%s stage=%s elapsed_ms=%d', trace['job'], trace['kind'],
+                    trace['stage'], (asyncio.get_running_loop().time() - start) * 1000)
+
+
+async def _run_job(db, bot, router, vault, settings, media_lane, trace):
     async with db.transaction() as session:
         now = utcnow()
         job = await session.scalar(select(Job).where(Job.state.in_(["pending", "running", "waiting_media"]),
+            Job.kind.in_(MEDIA_KINDS) if media_lane else Job.kind.not_in(MEDIA_KINDS),
             or_(Job.lease_until.is_(None), Job.lease_until < now)).order_by(Job.created_at)
             .with_for_update(skip_locked=True).limit(1))
         if not job:
             return
+        trace.update(job=job.id, kind=job.kind, stage='claim')
         if job.attempts >= 3:
             job.state, job.payload = "failed", {}
             return
@@ -196,16 +234,27 @@ async def run_job(db, bot, router, vault, settings):
             job.payload.get("config_version") != group.version):
             job.state, job.payload = "stale", {}
             return
+        trace['stage'] = 'membership'
         if not indexing and not await is_member(bot, group.chat_id, job.owner):
+            logger.warning('job_access_denied job=%s', job.id)
             job.state, job.payload = "access_denied", {}
             return
         payload = dict(job.payload)
+        if media_lane and not settings.media:
+            trace['stage'] = 'media_disabled'
+            if not indexing:
+                await add_job_output(session, job, group, scope, 'Обработка вложений отключена на сервере.')
+            job.state, job.payload = 'failed', {}
+            return
         if job.state == "waiting_media":
+            trace['stage'] = 'media_result'
             media = await session.get(MediaTask, job.id)
-            if media and media.state in ("pending", "running"):
+            if media and media.state in ('pending', 'running') and now - media.created_at < timedelta(minutes=12):
+                trace['stage'] = 'waiting'
                 job.lease_until = now + timedelta(seconds=3)
                 return
             if not media or media.state != "done":
+                logger.warning('media_failed job=%s worker_state=%s', job.id, media.state if media else 'absent')
                 if not indexing:
                     await add_job_output(session, job, group, scope,
                         "Не удалось безопасно обработать вложение: формат, лимит, таймаут или worker недоступен.")
@@ -243,21 +292,27 @@ async def run_job(db, bot, router, vault, settings):
         job.state, job.lease_until = "running", now + timedelta(minutes=12)
         job.attempts += 1
         identifier, job_kind = job.id, job.kind
-        key_text = vault.decrypt(group.id, key.ciphertext) if key else ''
+        trace['stage'] = 'decrypt'
+        key_text = vault.decrypt(group.id, key.ciphertext) if key and not indexing else ''
+        trace['stage'] = 'context'
         effective = {**group.settings, **scope.settings}
         records = await build_context(session, scope.id, payload.get("question", ""),
                                       budget=max(1000, settings.input_chars - 5000),
-                                      reply_id=payload.get("reply_id"), timezone=group.timezone)
+                                      reply_id=payload.get("reply_id"), timezone=group.timezone) if not media_lane else []
         from .temporal_context import clock_context
         calendar = clock_context(group.timezone, now)
         summary_sources = list((await session.scalars(select(Message.id).where(
-            Message.scope_id == scope.id, Message.expires_at > now))).all())
+            Message.scope_id == scope.id, Message.expires_at > now))).all()) if job_kind == 'summarize' else []
+    trace['stage'] = 'download' if media_lane and 'extracted' not in payload else 'provider'
+    logger.info('job_start job=%s kind=%s stage=%s', identifier, job_kind, trace['stage'])
     plan_items = None
     management = None
     creation = None
     if job_kind in ("analyze", "lesson_plan", "index_file") and "extracted" not in payload:
-        path = Path("/media") / identifier
+        path = settings.media_dir / identifier
         try:
+            if settings.media_lite and (payload['media_kind'] == 'video' or not 0 < (payload.get('file_size') or 0) <= 3_000_000):
+                raise ValueError('lite_limit')
             # BytesIO is capped on every write; Telegram metadata is not trusted as a size limit.
             class LimitedBuffer(io.BytesIO):
                 def write(self, value):
@@ -267,8 +322,11 @@ async def run_job(db, bot, router, vault, settings):
             buffer = LimitedBuffer()
             info = await bot.get_file(payload["file_id"])
             await asyncio.wait_for(bot.download_file(info.file_path, destination=buffer), timeout=60)
-            await asyncio.to_thread(path.write_bytes, buffer.getvalue())
-            path.chmod(0o666)
+            def write_input():
+                with path.open('xb') as stream:
+                    stream.write(buffer.getbuffer())
+                path.chmod(0o640 if settings.media_lite else 0o666)
+            await asyncio.to_thread(write_input)
             async with db.transaction() as session:
                 current = await session.get(Job, identifier, with_for_update=True)
                 if current and current.state == "running":
@@ -277,7 +335,8 @@ async def run_job(db, bot, router, vault, settings):
                 else:
                     path.unlink(missing_ok=True)
             return
-        except Exception:
+        except Exception as exc:
+            failure('download_failed', exc, job=identifier)
             path.unlink(missing_ok=True)
             answer = "Не удалось скачать вложение в безопасных пределах. Попробуйте меньший файл."
             if job_kind == 'index_file':
@@ -350,7 +409,7 @@ async def run_job(db, bot, router, vault, settings):
             if requested_day(question, group.timezone):
                 joined = '\n'.join(segments)
                 segments = [dated_excerpt(joined, question, settings.input_chars - 2500, group.timezone)]
-            images = extracted.get("images", []) if settings.provider == "openrouter" else []
+            images = extracted.get('images', []) if settings.provider == 'openrouter' or settings.lama_vision else []
             try:
                 partials = []
                 if len(segments) > 8:
@@ -372,7 +431,7 @@ async def run_job(db, bot, router, vault, settings):
                     except Unavailable:
                         raise Unavailable("Бесплатная vision-модель недоступна, OCR не извлёк текст.") from None
                 if not partials:
-                    raise Unavailable("Текст не извлечён; подходящей бесплатной обработки нет.")
+                    raise Unavailable('Текст не распознан. Для анализа фотографии без текста нужна модель с Vision.')
                 if len(partials) == 1:
                     answer = partials[0]
                 else:
@@ -392,7 +451,9 @@ async def run_job(db, bot, router, vault, settings):
                     calendar + '\n' + effective.get("role", "Помощник команды"),
                     effective.get("personality", "Кратко и вежливо"))
             except Unavailable as exc:
+                failure('provider_unavailable', exc, job=identifier)
                 answer = str(exc)
+    trace['stage'] = 'finalize'
     async with db.transaction() as session:
         current = await session.get(Job, identifier, with_for_update=True)
         group = await session.get(Group, job.group_id, with_for_update=True)
@@ -491,7 +552,7 @@ async def loop(name, action, interval):
             raise
         except Exception as exc:
             # Exception messages/tracebacks may contain tokens, DB credentials or chat text.
-            logger.error("task_failed task=%s type=%s", name, type(exc).__name__)
+            failure('task_failed', exc, task=name)
         await asyncio.sleep(interval)
 
 
@@ -500,8 +561,9 @@ async def cleanup(db, settings):
         await retention_cleanup(session, settings.retention_days)
         await session.execute(delete(MediaTask).where(MediaTask.created_at < utcnow() - timedelta(hours=1)))
     import time
-    root = Path("/media")
-    if root.exists():
+    root = settings.media_dir
+    if settings.media and root.exists():
         for path in root.iterdir():
-            if path.is_file() and time.time() - path.stat().st_mtime > 3600:
+            if (len(path.name) == 24 and all(c in '0123456789abcdef' for c in path.name)
+                    and path.is_file() and time.time() - path.stat().st_mtime > 3600):
                 path.unlink(missing_ok=True)

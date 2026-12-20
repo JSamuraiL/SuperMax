@@ -15,11 +15,38 @@ from .runtime import cleanup, loop, run_job, schedule_tick, send_tick
 from .security import Vault
 from .service import Service
 from .message_cleanup import tick as cleanup_messages
-from .network import create_bot, diagnostic_traceback
+from .network import create_bot
+from .diagnostics import configure, failure, log
+from sqlalchemy.exc import DataError, IntegrityError
+
+
+async def process_event(db, service, event, attempts):
+    uid = event.update_id
+    async with db.transaction() as session:
+        if await session.get(Processed, uid):
+            return
+        try:
+            async with session.begin_nested():
+                await asyncio.wait_for(service.handle(session, event), timeout=90)
+                await session.flush()
+        except ValueError as exc:
+            failure('update_invalid', exc, update=uid)
+            if event.message:
+                service.update_id = uid
+                await service.enqueue(session, event.message, 'Некорректные параметры. Проверьте /help.')
+        except (DataError, IntegrityError, TypeError, AttributeError, KeyError, IndexError,
+                OverflowError, UnicodeError) as exc:
+            # Roll back only this update. Never advance the cursor on DB outages.
+            attempts[uid] = attempts.get(uid, 0) + 1
+            if attempts[uid] < 3:
+                raise
+            failure('update_quarantined', exc, update=uid, attempts=attempts[uid])
+        session.add(Processed(update_id=uid))
+    attempts.pop(uid, None)
 
 
 async def main():
-    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    configure()
     for name in ("httpx", "httpcore", "aiogram", "sqlalchemy"):
         logging.getLogger(name).setLevel(logging.CRITICAL)
     settings = Settings.load()
@@ -56,39 +83,35 @@ async def main():
                 asyncio.create_task(loop("scheduler", lambda: schedule_tick(db), 2)),
                 asyncio.create_task(loop("sender", lambda: send_tick(db, bot, last_sent), .3)),
                 asyncio.create_task(loop("jobs", lambda: run_job(db, bot, router, service.vault, settings), 1)),
+                asyncio.create_task(loop('media_jobs', lambda: run_job(
+                    db, bot, router, service.vault, settings, media_lane=True), 2)),
                 asyncio.create_task(loop("cleanup", lambda: cleanup(db, settings), 60)),
             ]
             offset = None
-            logging.getLogger("supermax").warning("bot_ready")
+            attempts = {}
+            heartbeat = 0
+            log.info('bot_ready media=%s provider=%s tg_proxy=%s llm_proxy=%s', settings.media,
+                     settings.provider, bool(os.getenv('TELEGRAM_PROXY_URL')), bool(os.getenv('LLM_PROXY_URL')))
             stage = 'polling'
             try:
                 while not stop.is_set():
                     try:
+                        stage = 'get_updates'
                         updates = await bot(GetUpdates(offset=offset, timeout=15, limit=20,
                             allowed_updates=["message", "edited_message", "callback_query", "my_chat_member"]),
                             request_timeout=25)
+                        if asyncio.get_running_loop().time() >= heartbeat:
+                            log.info('poll_ok batch=%d', len(updates))
+                            heartbeat = asyncio.get_running_loop().time() + 60
+                        stage = 'handle_update'
                         for event in updates:
-                            async with db.transaction() as session:
-                                if await session.get(Processed, event.update_id):
-                                    offset = event.update_id + 1
-                                    continue
-                                # Savepoint ensures user validation cannot leave half an action committed.
-                                try:
-                                    async with session.begin_nested():
-                                        await service.handle(session, event)
-                                except ValueError:
-                                    message = event.message
-                                    if message:
-                                        service.update_id = event.update_id
-                                        await service.enqueue(session, message,
-                                            "Некорректные параметры. Проверьте формат команды в /help. "
-                                            "Для даты используйте ГГГГ-ММ-ДД ЧЧ:ММ; зона — Europe/Moscow.")
-                                session.add(Processed(update_id=event.update_id))
+                            await process_event(db, service, event, attempts)
                             offset = event.update_id + 1
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logging.getLogger("supermax").error("poll_failed type=%s", type(exc).__name__)
+                        failure('poll_failed', exc, stage=stage,
+                                update=event.update_id if stage == 'handle_update' else '-')
                         await asyncio.sleep(5)
             finally:
                 for task in tasks:
@@ -110,7 +133,7 @@ if __name__ == "__main__":
         pass
     except Exception as exc:
         if os.getenv('STARTUP_DIAGNOSTICS', 'false').lower() == 'true':
-            print(diagnostic_traceback(exc))
+            failure('startup_failed', exc)
         # Never print exception detail containing credentials from Telegram/SQL/HTTP URLs.
         print("STARTUP_FAILED:", type(exc).__name__, "Проверьте Docker, миграции, секреты и webhook.")
         raise SystemExit(1) from None
